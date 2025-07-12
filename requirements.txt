@@ -8,3 +8,4 @@ openai-agents
 openai
 httpx
 aiofiles
+motor  

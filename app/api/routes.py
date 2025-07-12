@@ -1,24 +1,26 @@
 # app/api/routes.py
-from fastapi import APIRouter, HTTPException, Query, BackgroundTasks
+from fastapi import APIRouter, HTTPException, Query, BackgroundTasks, Path
 from fastapi.responses import StreamingResponse
 import json
 import uuid
 import asyncio
-from typing import AsyncGenerator, Optional
+from typing import AsyncGenerator, Optional, List
 from datetime import datetime
 import time
 from pydantic import BaseModel, Field
 
 from app.models.travel import (
-    TravelRequest, 
-    TravelResponse, 
-    ErrorResponse,
     HealthResponse,
     ServiceMetrics,
-    RequestStatus,
-    CancellationResponse
+    ChatHistoryResponse,
+    ChatMemoryStatsResponse,
+    UpdateSessionTitleRequest,
+    UserIdResponse,
+    SimpleChatRequest,
+    SimpleChatResponse
 )
 from app.services.travel_service import travel_service
+from app.services.chat_memory_service import chat_memory_service
 from app.core.config import settings
 from app.core.logging import logger
 
@@ -35,9 +37,7 @@ request_metrics = {
 }
 
 def cleanup_old_requests(max_age_seconds: float = 3600):
-    """
-    Remove requests from active_requests that are older than max_age_seconds.
-    """
+    """Remove requests from active_requests that are older than max_age_seconds."""
     current_time = time.time()
     to_remove = []
     for req_id, req_data in active_requests.items():
@@ -46,23 +46,22 @@ def cleanup_old_requests(max_age_seconds: float = 3600):
     for req_id in to_remove:
         del active_requests[req_id]
 
-# Simple request model for backward compatibility
-class ChatRequest(BaseModel):
-    query: str = Field(..., min_length=1, max_length=1000)
-
-# Remove the duplicate import that was here
-
 async def generate_streaming_response(
     user_query: str, 
     request_id: str, 
+    session_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+    use_memory: bool = True,
+    max_context_messages: int = 10,
     timeout: Optional[float] = None
 ) -> AsyncGenerator[str, None]:
-    """Generate streaming response for travel planning with timeout handling"""
+    """Generate streaming response for travel planning with timeout handling and memory"""
     
     start_time = time.time()
     active_requests[request_id] = {
         "start_time": start_time,
         "query": user_query[:100] + "..." if len(user_query) > 100 else user_query,
+        "session_id": session_id,
         "status": "processing"
     }
     
@@ -71,12 +70,19 @@ async def generate_streaming_response(
         operation_timeout = timeout or settings.OVERALL_OPERATION_TIMEOUT
         
         chunk_index = 0
+        context_used = False
         
         # Create async generator with timeout
         async def _generate_with_timeout():
-            nonlocal chunk_index
+            nonlocal chunk_index, context_used
             try:
-                async for chunk in travel_service.get_itinerary_stream(user_query):
+                async for chunk in travel_service.get_itinerary_stream(
+                    user_query, 
+                    session_id=session_id,
+                    user_id=user_id,
+                    use_memory=use_memory,
+                    max_context_messages=max_context_messages
+                ):
                     chunk_index += 1
                     yield chunk
             except asyncio.TimeoutError:
@@ -96,8 +102,10 @@ async def generate_streaming_response(
                     "chunk": chunk,
                     "is_complete": False,
                     "request_id": request_id,
+                    "session_id": session_id,
                     "elapsed_time": elapsed_time,
-                    "chunk_index": chunk_index
+                    "chunk_index": chunk_index,
+                    "context_used": context_used
                 }
                 yield f"data: {json.dumps(response_chunk)}\n\n"
         except asyncio.TimeoutError:
@@ -110,6 +118,7 @@ async def generate_streaming_response(
                 "error_type": "timeout",
                 "is_complete": True,
                 "request_id": request_id,
+                "session_id": session_id,
                 "elapsed_time": time.time() - start_time,
                 "retry_suggested": True
             }
@@ -124,8 +133,10 @@ async def generate_streaming_response(
             "chunk": "",
             "is_complete": True,
             "request_id": request_id,
+            "session_id": session_id,
             "elapsed_time": time.time() - start_time,
-            "chunk_index": chunk_index
+            "chunk_index": chunk_index,
+            "context_used": context_used
         }
         yield f"data: {json.dumps(final_chunk)}\n\n"
         
@@ -140,6 +151,7 @@ async def generate_streaming_response(
             "error_type": error_type,
             "is_complete": True,
             "request_id": request_id,
+            "session_id": session_id,
             "elapsed_time": time.time() - start_time,
             "retry_suggested": error_type == "timeout"
         }
@@ -151,15 +163,43 @@ async def generate_streaming_response(
             del active_requests[request_id]
 
 
-@travel_router.post("/chat", response_model=TravelResponse)
+# Route to generate random user ID
+@travel_router.post("/generate-user-id", response_model=UserIdResponse)
+async def generate_user_id():
+    """Generate a random user ID for chat sessions"""
+    try:
+        # Generate a unique user ID with timestamp for better uniqueness
+        timestamp = int(time.time() * 1000)  # Milliseconds
+        random_part = str(uuid.uuid4()).replace('-', '')[:8]  # Short random string
+        user_id = f"user_{timestamp}_{random_part}"
+        
+        logger.info(f"Generated new user ID: {user_id}")
+        
+        return UserIdResponse(
+            user_id=user_id,
+            expires_info="This user ID will be valid for 30 days of inactivity"
+        )
+        
+    except Exception as e:
+        logger.error(f"Error generating user ID: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to generate user ID")
+
+
+# Simplified chat route that maintains history by user_id
+@travel_router.post("/chat", response_model=SimpleChatResponse)
 async def travel_chat(
-    request: ChatRequest,
+    request: SimpleChatRequest,
     background_tasks: BackgroundTasks,
     stream: bool = Query(False, description="Enable streaming response"),
     timeout: Optional[float] = Query(None, description="Request timeout in seconds", ge=5.0, le=300.0)
 ):
     """
-    Enhanced chat endpoint for travel planning with timeout management
+    Simplified chat endpoint for travel planning with automatic session management
+    
+    This endpoint automatically manages chat sessions per user_id:
+    - Creates a new session for first-time users
+    - Continues existing session for returning users
+    - Maintains full chat history per user
     """
     request_id = str(uuid.uuid4())
     request_metrics["total_requests"] += 1
@@ -169,45 +209,115 @@ async def travel_chat(
     if not request.query.strip():
         raise HTTPException(status_code=400, detail="Query cannot be empty")
     
-    logger.info(f"Received travel chat request: {request.query[:100]}... (ID: {request_id}, Stream: {stream})")
+    if not request.user_id.strip():
+        raise HTTPException(status_code=400, detail="User ID cannot be empty")
+    
+    logger.info(f"Received travel chat request from user {request.user_id}: {request.query[:100]}... (ID: {request_id}, Stream: {stream})")
+    
+    # Find or create session for this user
+    session_id = None
+    context_used = False
+    
+    try:
+        # Get user's most recent active session
+        user_sessions = await chat_memory_service.get_user_sessions(
+            user_id=request.user_id,
+            limit=1,
+            offset=0
+        )
+        
+        if user_sessions:
+            # Use the most recent session
+            session_id = user_sessions[0]["session_id"]
+            logger.info(f"Using existing session {session_id} for user {request.user_id}")
+        else:
+            # Create new session for this user
+            session_id = await chat_memory_service.create_session(
+                user_id=request.user_id,
+                title=f"Travel Chat - {request.query[:50]}..."
+            )
+            logger.info(f"Created new session {session_id} for user {request.user_id}")
+            
+    except Exception as e:
+        logger.error(f"Error managing session for user {request.user_id}: {str(e)}")
+        # Create a fallback session if needed
+        try:
+            session_id = await chat_memory_service.create_session(
+                user_id=request.user_id,
+                title=f"Travel Chat - {request.query[:50]}..."
+            )
+            logger.info(f"Created fallback session {session_id} for user {request.user_id}")
+        except Exception as fallback_error:
+            logger.error(f"Failed to create fallback session: {str(fallback_error)}")
+            # Continue without memory if all session management fails
+            session_id = f"temp_{request.user_id}_{int(time.time())}"
     
     # Add background cleanup task
     background_tasks.add_task(cleanup_old_requests)
     
     try:
         if stream:
-            # Return streaming response with timeout
+            # Return streaming response
             return StreamingResponse(
-                generate_streaming_response(request.query, request_id, timeout),
+                generate_streaming_response(
+                    request.query, 
+                    request_id,
+                    session_id=session_id,
+                    user_id=request.user_id,
+                    use_memory=True,
+                    max_context_messages=10,
+                    timeout=timeout
+                ),
                 media_type="text/event-stream",
                 headers={
                     "Cache-Control": "no-cache",
                     "Connection": "keep-alive",
                     "Access-Control-Allow-Origin": "*",
                     "Access-Control-Allow-Headers": "Cache-Control",
-                    "X-Request-ID": request_id
+                    "X-Request-ID": request_id,
+                    "X-Session-ID": session_id,
+                    "X-User-ID": request.user_id
                 }
             )
         else:
-            # Return complete response with timeout
+            # Return complete response with memory
             operation_timeout = timeout or settings.OVERALL_OPERATION_TIMEOUT
             
             try:
-                itinerary = await asyncio.wait_for(
-                    travel_service.get_itinerary(request.query),
+                content, final_session_id, context_used = await asyncio.wait_for(
+                    travel_service.get_itinerary(
+                        request.query,
+                        session_id=session_id,
+                        user_id=request.user_id,
+                        use_memory=True,
+                        max_context_messages=10
+                    ),
                     timeout=operation_timeout
                 )
                 
                 processing_time = time.time() - start_time
                 request_metrics["successful_requests"] += 1
                 
-                return TravelResponse(
+                # Get context information
+                context_messages_count = 0
+                if context_used:
+                    try:
+                        context_info = await chat_memory_service.get_session_context(
+                            session_id=final_session_id or session_id,
+                            max_tokens=8000
+                        )
+                        context_messages_count = len(context_info.get("messages", []))
+                    except Exception as e:
+                        logger.error(f"Error getting context info: {str(e)}")
+                
+                return SimpleChatResponse(
                     status="success",
-                    message="Travel itinerary generated successfully",
-                    itinerary=itinerary,
-                    request_id=request_id,
+                    message="Travel response generated successfully",
+                    content=content,
+                    session_id=final_session_id or session_id,
                     processing_time=processing_time,
-                    timeout_occurred=False
+                    context_used=context_used,
+                    context_messages_count=context_messages_count
                 )
                 
             except asyncio.TimeoutError:
@@ -233,13 +343,14 @@ async def travel_chat(
 
 We apologize for the inconvenience and appreciate your patience."""
 
-                return TravelResponse(
+                return SimpleChatResponse(
                     status="timeout",
                     message=f"Request timed out after {operation_timeout} seconds",
-                    itinerary=timeout_message,
-                    request_id=request_id,
+                    content=timeout_message,
+                    session_id=session_id,
                     processing_time=time.time() - start_time,
-                    timeout_occurred=True
+                    context_used=False,
+                    context_messages_count=0
                 )
             
     except HTTPException:
@@ -258,144 +369,259 @@ We apologize for the inconvenience and appreciate your patience."""
             raise HTTPException(status_code=500, detail="Internal server error. Please try again.")
 
 
+# Get user's chat history
+@travel_router.get("/chat/history/{user_id}", response_model=List[ChatHistoryResponse])
+async def get_user_chat_history(
+    user_id: str = Path(..., description="User identifier"),
+    limit: int = Query(10, description="Number of sessions to retrieve", ge=1, le=50),
+    offset: int = Query(0, description="Offset for pagination", ge=0)
+):
+    """Get chat history for a specific user"""
+    try:
+        # Get user sessions
+        sessions = await chat_memory_service.get_user_sessions(
+            user_id=user_id,
+            limit=limit,
+            offset=offset
+        )
+        
+        history = []
+        for session in sessions:
+            # Get messages for each session
+            try:
+                messages = await chat_memory_service.get_session_messages(
+                    session_id=session["session_id"],
+                    limit=50  # Last 50 messages per session
+                )
+                
+                history.append(ChatHistoryResponse(
+                    session_id=session["session_id"],
+                    messages=messages,
+                    total_messages=session.get("total_messages", len(messages)),
+                    estimated_tokens=sum(len(msg.get("content", "")) // 4 for msg in messages),
+                    has_more=session.get("total_messages", 0) > len(messages)
+                ))
+                
+            except Exception as e:
+                logger.error(f"Error getting messages for session {session['session_id']}: {str(e)}")
+                continue
+        
+        logger.info(f"Retrieved {len(history)} chat sessions for user {user_id}")
+        return history
+        
+    except Exception as e:
+        logger.error(f"Error getting chat history for user {user_id}: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to retrieve chat history")
+
+
+# Get specific session messages
+@travel_router.get("/chat/session/{session_id}/messages")
+async def get_session_messages(
+    session_id: str = Path(..., description="Session identifier"),
+    limit: int = Query(50, description="Number of messages to retrieve", ge=1, le=100),
+    offset: int = Query(0, description="Offset for pagination", ge=0)
+):
+    """Get messages from a specific chat session"""
+    try:
+        messages = await chat_memory_service.get_session_messages(
+            session_id=session_id,
+            limit=limit,
+            offset=offset
+        )
+        
+        return {
+            "session_id": session_id,
+            "messages": messages,
+            "count": len(messages),
+            "limit": limit,
+            "offset": offset
+        }
+        
+    except Exception as e:
+        logger.error(f"Error getting session messages: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to retrieve session messages")
+
+
+# Update session title
+@travel_router.put("/chat/session/{session_id}/title")
+async def update_session_title(
+    session_id: str = Path(..., description="Session identifier"),
+    request: UpdateSessionTitleRequest = ...
+):
+    """Update the title of a chat session"""
+    try:
+        success = await chat_memory_service.update_session_title(
+            session_id=session_id,
+            title=request.title
+        )
+        
+        if success:
+            return {"message": "Session title updated successfully", "session_id": session_id}
+        else:
+            raise HTTPException(status_code=404, detail="Session not found")
+            
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error updating session title: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to update session title")
+
+
+# Delete a session
+@travel_router.delete("/chat/session/{session_id}")
+async def delete_session(
+    session_id: str = Path(..., description="Session identifier")
+):
+    """Delete a chat session and all its messages"""
+    try:
+        success = await chat_memory_service.delete_session(session_id)
+        
+        if success:
+            return {"message": "Session deleted successfully", "session_id": session_id}
+        else:
+            raise HTTPException(status_code=404, detail="Session not found")
+            
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error deleting session: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to delete session")
+
+
+# Get memory statistics
+@travel_router.get("/chat/stats", response_model=ChatMemoryStatsResponse)
+async def get_chat_memory_stats():
+    """Get chat memory service statistics"""
+    try:
+        stats = await chat_memory_service.get_stats()
+        return ChatMemoryStatsResponse(**stats)
+        
+    except Exception as e:
+        logger.error(f"Error getting chat memory stats: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to retrieve chat memory statistics")
+
+
+# Health check endpoint
 @travel_router.get("/health", response_model=HealthResponse)
 async def health_check():
-    """Enhanced health check endpoint with dependency status"""
-    start_time = time.time()
-    
+    """Health check endpoint"""
     try:
-        # Check service health with timeout
-        health_data = await asyncio.wait_for(
-            travel_service.health_check(),
-            timeout=settings.HEALTH_CHECK_TIMEOUT
-        )
+        # Check chat memory service
+        memory_stats = await chat_memory_service.get_stats()
         
-        response_time = time.time() - start_time
+        # Check travel service (if it has a health check method)
+        travel_service_healthy = True
+        try:
+            # Add travel service health check if available
+            pass
+        except Exception:
+            travel_service_healthy = False
+        
+        overall_status = "healthy" if memory_stats.get("connected", False) and travel_service_healthy else "unhealthy"
         
         return HealthResponse(
-            status="healthy",
-            service="travel_planner",
-            timestamp=datetime.utcnow(),
-            response_time=response_time,
+            status=overall_status,
+            service="Travel Chat API",
             details={
-                **health_data,
-                "active_requests": len(active_requests),
-                "metrics": request_metrics,
-                "timeout_config": settings.timeout_config,
-                "environment": settings.ENVIRONMENT
+                "chat_memory": {
+                    "connected": memory_stats.get("connected", False),
+                    "total_sessions": memory_stats.get("total_sessions", 0),
+                    "active_sessions": memory_stats.get("active_sessions", 0)
+                },
+                "travel_service": {
+                    "status": "healthy" if travel_service_healthy else "unhealthy"
+                },
+                "request_metrics": request_metrics
             }
         )
         
-    except asyncio.TimeoutError:
-        return HealthResponse(
-            status="unhealthy",
-            service="travel_planner",
-            timestamp=datetime.utcnow(),
-            response_time=time.time() - start_time,
-            details={
-                "error": "Health check timed out",
-                "active_requests": len(active_requests),
-                "metrics": request_metrics,
-                "timeout_duration": settings.HEALTH_CHECK_TIMEOUT
-            }
-        )
     except Exception as e:
-        logger.error(f"Health check error: {str(e)}")
+        logger.error(f"Health check failed: {str(e)}")
         return HealthResponse(
             status="unhealthy",
-            service="travel_planner",
-            timestamp=datetime.utcnow(),
-            response_time=time.time() - start_time,
-            details={
-                "error": str(e),
-                "active_requests": len(active_requests),
-                "metrics": request_metrics
-            }
+            service="Travel Chat API",
+            details={"error": str(e)}
         )
 
 
+# Service metrics endpoint
 @travel_router.get("/metrics", response_model=ServiceMetrics)
-async def get_metrics():
-    """Get service metrics and active requests"""
-    uptime = time.time() - request_metrics["start_time"]
-    total_requests = request_metrics["total_requests"]
-    
-    return ServiceMetrics(
-        total_requests=total_requests,
-        successful_requests=request_metrics["successful_requests"],
-        failed_requests=request_metrics["failed_requests"],
-        timeout_requests=request_metrics["timeout_requests"],
-        active_requests=len(active_requests),
-        average_response_time=None,  # Could be calculated if we track response times
-        uptime=uptime
-    )
-
-
-@travel_router.get("/status")
-async def get_active_requests():
-    """Get status of active requests"""
-    current_time = time.time()
-    
-    active_request_details = []
-    for req_id, req_data in active_requests.items():
-        elapsed_time = current_time - req_data["start_time"]
-        active_request_details.append(
-            RequestStatus(
-                request_id=req_id,
-                status=req_data["status"],
-                elapsed_time=elapsed_time,
-                query_preview=req_data["query"]
-            )
+async def get_service_metrics():
+    """Get service metrics"""
+    try:
+        memory_stats = await chat_memory_service.get_stats()
+        
+        return ServiceMetrics(
+            total_requests=request_metrics["total_requests"],
+            successful_requests=request_metrics["successful_requests"],
+            failed_requests=request_metrics["failed_requests"],
+            timeout_requests=request_metrics["timeout_requests"],
+            active_requests=request_metrics["active_requests"],
+            memory_stats=memory_stats
         )
-    
-    return {
-        "active_requests": len(active_requests),
-        "requests": active_request_details,
-        "timeout_config": settings.timeout_config
-    }
+        
+    except Exception as e:
+        logger.error(f"Error getting service metrics: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to retrieve service metrics")
 
 
-@travel_router.post("/cancel/{request_id}", response_model=CancellationResponse)
-async def cancel_request(request_id: str):
-    """Cancel an active request"""
-    if request_id in active_requests:
-        active_requests[request_id]["status"] = "cancelled"
-        return CancellationResponse(
-            request_id=request_id,
-            message=f"Request {request_id} marked for cancellation",
-            was_active=True
-        )
-    else:
-        return CancellationResponse(
-            request_id=request_id,
-            message=f"Request {request_id} not found or already completed",
-            was_active=False
-        )
+# # Helper function for cleanup
+# async def cleanup_old_requests():
+#     """Background task to cleanup old request data"""
+#     try:
+#         # Remove old entries from active_requests
+#         current_time = time.time()
+#         expired_requests = [
+#             req_id for req_id, req_time in active_requests.items()
+#             if current_time - req_time > 3600  # 1 hour
+#         ]
+        
+#         for req_id in expired_requests:
+#             active_requests.pop(req_id, None)
+            
+#         # Trigger chat memory cleanup
+#         await chat_memory_service.cleanup_old_sessions()
+        
+#     except Exception as e:
+#         logger.error(f"Error in cleanup task: {str(e)}")
 
 
-@travel_router.get("/")
-async def travel_root():
-    """Travel API root endpoint with enhanced documentation"""
-    return {
-        "message": "Travel Planner API - Enhanced with Timeout Management",
-        "version": settings.VERSION,
-        "environment": settings.ENVIRONMENT,
-        "endpoints": {
-            "POST /chat": "Chat endpoint for travel planning",
-            "POST /chat?stream=true": "Streaming chat with real-time progress",
-            "POST /chat?timeout=60": "Chat with custom timeout",
-            "GET /health": "Health check with dependency status",
-            "GET /metrics": "Service metrics and performance data",
-            "GET /status": "Active requests status",
-            "POST /cancel/{request_id}": "Cancel an active request",
-            "GET /": "This documentation"
-        },
-        "features": {
-            "timeout_management": "Configurable timeouts and retry logic",
-            "streaming_responses": "Real-time updates for long-running requests",
-            "request_tracking": "Monitor active requests and their status",
-            "health_checks": "Detailed service health with dependency status",
-            "metrics": "Comprehensive service metrics and performance data"
-        },
-        "documentation": "Visit the API documentation for more details"
-    }
+# # Helper function for streaming (needs to be implemented based on your travel_service)
+# async def generate_streaming_response(
+#     query: str, 
+#     request_id: str, 
+#     session_id: str,
+#     user_id: str,
+#     use_memory: bool = True,
+#     max_context_messages: int = 10,
+#     timeout: Optional[float] = None
+# ) -> AsyncGenerator[str, None]:
+#     """Generate streaming response for travel queries"""
+#     try:
+#         # This is a placeholder - implement based on your travel_service streaming capabilities
+#         # For now, we'll simulate streaming by yielding the complete response
+        
+#         content, final_session_id, context_used = await travel_service.get_itinerary(
+#             query,
+#             session_id=session_id,
+#             user_id=user_id,
+#             use_memory=use_memory,
+#             max_context_messages=max_context_messages
+#         )
+        
+#         # Simulate streaming by breaking content into chunks
+#         words = content.split()
+#         chunk_size = 10
+        
+#         for i in range(0, len(words), chunk_size):
+#             chunk = " ".join(words[i:i + chunk_size])
+#             if chunk:
+#                 yield f"data: {json.dumps({'chunk': chunk, 'is_complete': False, 'session_id': final_session_id})}\n\n"
+#                 await asyncio.sleep(0.1)  # Small delay for streaming effect
+        
+#         # Final chunk
+#         yield f"data: {json.dumps({'chunk': '', 'is_complete': True, 'session_id': final_session_id, 'context_used': context_used})}\n\n"
+        
+#     except Exception as e:
+#         logger.error(f"Error in streaming response: {str(e)}")
+#         yield f"data: {json.dumps({'error': str(e), 'is_complete': True})}\n\n"

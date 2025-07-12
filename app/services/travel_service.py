@@ -1,7 +1,7 @@
 # app/services/travel_service.py
 import os
 import asyncio
-from typing import AsyncGenerator
+from typing import AsyncGenerator, List, Dict, Any, Optional
 from openai.types.chat import ChatCompletionChunk
 from agents import Agent, Runner
 from openai import AsyncOpenAI
@@ -9,10 +9,11 @@ from agents.mcp.server import MCPServerSse
 
 from app.core.config import settings
 from app.core.logging import logger
+from app.services.chat_memory_service import chat_memory_service
 
 
 class TravelPlannerService:
-    """Service for travel planning using MCP agents"""
+    """Service for travel planning using MCP agents with chat memory"""
     
     def __init__(self):
         # Configure MCP server with longer timeout
@@ -29,19 +30,25 @@ class TravelPlannerService:
             timeout=settings.OPENAI_TIMEOUT
         )
         
-        self.instructions = """You are an expert travel planner.
-Given a user query, resolve it, if needed you will use the connected MCP tool to assist with travel planning tasks. Your tasks include:
+        self.base_instructions = """You are an expert travel planner with access to conversation history.
+Given a user query and conversation context, resolve it, if needed you will use the connected MCP tool to assist with travel planning tasks. Your tasks include:
 
-1. Search for flight options using the tools from the mcp server,
-2. Search for hotel options using the tools from the mcp server, keeping in mind the user's preferences.
-3. Once you've decided the best options based on the user query, for each flight and hotel, include the booking link, for hotels you may include thumbnail image links.
-4. Estimate the total budget (flight + hotel for the stay).
-5. Suggest a list of fun activities at the destination based on your knowledge about the destination.
-6. Format the entire report in Markdown with clear headings and bullet points.
+1. **Context Awareness**: Review the conversation history to understand the user's preferences, previous requests, and ongoing travel plans.
+2. **Search for flight options** using the tools from the mcp server, considering previously mentioned preferences.
+3. **Search for hotel options** using the tools from the mcp server, keeping in mind the user's stated preferences and budget.
+4. **Reference previous conversations**: If the user refers to "the trip we discussed" or similar, use the conversation history to understand what they mean.
+5. **Maintain continuity**: Build upon previous suggestions and remember user feedback.
+6. **Provide booking links**: For each flight and hotel recommendation, include booking links and thumbnail images where available.
+7. **Budget tracking**: Estimate total budget and compare with any previously mentioned budget constraints.
+8. **Activity suggestions**: Suggest activities based on the destination and any previously expressed interests.
+9. **Format in Markdown**: Present everything in clear, organized Markdown format.
 
-Any other suggestions which make the trip fun are also welcome.
-
-Important: If any tool call fails due to timeout or connection issues, continue with the available information and mention the limitation in your response."""
+**Important Instructions:**
+- If this is a continuation of a previous conversation, acknowledge what was previously discussed
+- If user preferences or constraints were mentioned before, respect and reference them
+- If any tool call fails due to timeout or connection issues, continue with available information
+- Be conversational and reference the chat history naturally
+- If the user asks about "my trip" or "the hotel I mentioned," refer to the conversation history"""
 
     async def _connect_with_retry(self, max_retries: int = None, delay: float = None) -> bool:
         """Connect to MCP server with retry logic"""
@@ -62,20 +69,101 @@ Important: If any tool call fails due to timeout or connection issues, continue 
                     return False
         return False
 
-    async def get_itinerary_stream(self, user_query: str, history: list = None) -> AsyncGenerator[str, None]:
+    async def _build_context_prompt(self, user_query: str, session_id: Optional[str] = None, 
+                                  max_context_messages: int = 10) -> tuple[str, bool]:
+        """Build context-aware prompt from chat history"""
+        context_used = False
+        context_prompt = ""
+        
+        if session_id:
+            try:
+                # Get session context
+                session_context = await chat_memory_service.get_session_context(
+                    session_id, max_tokens=4000
+                )
+                
+                if session_context and session_context.get("messages"):
+                    messages = session_context["messages"][-max_context_messages:]  # Get recent messages
+                    
+                    if messages:
+                        context_used = True
+                        context_prompt = "\n\n**CONVERSATION HISTORY:**\n"
+                        
+                        for msg in messages:
+                            role = msg.get("role", "unknown")
+                            content = msg.get("content", "")
+                            timestamp = msg.get("timestamp", "")
+                            
+                            if role == "user":
+                                context_prompt += f"User: {content}\n"
+                            elif role == "assistant":
+                                context_prompt += f"Assistant: {content}\n"
+                        
+                        context_prompt += "\n**END OF CONVERSATION HISTORY**\n\n"
+                        
+                        logger.info(f"Using context from {len(messages)} previous messages")
+                    
+            except Exception as e:
+                logger.error(f"Error building context prompt: {str(e)}")
+                # Continue without context if there's an error
+        
+        full_prompt = f"{context_prompt}**CURRENT USER QUERY:** {user_query}"
+        return full_prompt, context_used
+
+    async def _save_message_to_memory(self, session_id: str, role: str, content: str, 
+                                    metadata: Optional[Dict[str, Any]] = None):
+        """Save message to chat memory"""
+        try:
+            await chat_memory_service.add_message(
+                session_id=session_id,
+                role=role,
+                content=content,
+                metadata=metadata
+            )
+        except Exception as e:
+            logger.error(f"Error saving message to memory: {str(e)}")
+            # Don't raise the error - continue even if memory save fails
+
+    async def get_itinerary_stream(self, user_query: str, session_id: Optional[str] = None,
+                                 user_id: Optional[str] = None, use_memory: bool = True,
+                                 max_context_messages: int = 10) -> AsyncGenerator[str, None]:
         """
-        Generate travel itinerary with streaming response
+        Generate travel itinerary with streaming response and chat memory
         
         Args:
             user_query: User's travel planning query
-            history: Optional conversation history
+            session_id: Optional chat session ID
+            user_id: Optional user ID
+            use_memory: Whether to use chat memory
+            max_context_messages: Maximum context messages to use
             
         Yields:
             str: Streaming response chunks
         """
         connection_successful = False
+        context_used = False
         
         try:
+            # Create new session if needed
+            if use_memory and not session_id:
+                session_id = await chat_memory_service.create_session(
+                    user_id=user_id,
+                    title=f"Travel Chat - {user_query[:50]}..."
+                )
+                logger.info(f"Created new session: {session_id}")
+            
+            # Save user message to memory
+            if use_memory and session_id:
+                await self._save_message_to_memory(session_id, "user", user_query)
+            
+            # Build context-aware prompt
+            if use_memory and session_id:
+                enhanced_query, context_used = await self._build_context_prompt(
+                    user_query, session_id, max_context_messages
+                )
+            else:
+                enhanced_query = user_query
+            
             # Try to connect with retry logic
             connection_successful = await self._connect_with_retry()
             
@@ -90,17 +178,21 @@ Important: If any tool call fails due to timeout or connection issues, continue 
             
             agent = Agent(
                 name="Travel Planner",
-                instructions=self.instructions,
+                instructions=self.base_instructions,
                 mcp_servers=mcp_servers,
                 model=settings.OPENAI_MODEL
             )
             
+            context_note = "Using conversation history for context." if context_used else "No previous conversation context."
+            availability_note = "Real-time search tools are available." if connection_successful else "Real-time search tools are currently unavailable."
+            
             task = f"""You are a helpful travel planner assistant. 
-{'Use the connected MCP tool to assist with travel planning tasks.' if connection_successful else 'Provide general travel recommendations based on your knowledge.'}
+{self.base_instructions}
 
-User Query: {user_query}
+{context_note}
+{availability_note}
 
-{'Note: Real-time search tools are available for flights and hotels.' if connection_successful else 'Note: Real-time search tools are currently unavailable, but I can provide general guidance and recommendations.'}
+{enhanced_query}
 """
             
             think_buffer = ""
@@ -134,6 +226,13 @@ User Query: {user_query}
                                 response_buffer += token
                                 if len(response_buffer) > 0:
                                     yield token
+                
+                # Save assistant response to memory
+                if use_memory and session_id and response_buffer:
+                    await self._save_message_to_memory(
+                        session_id, "assistant", response_buffer,
+                        metadata={"context_used": context_used, "connection_successful": connection_successful}
+                    )
                                     
             except asyncio.TimeoutError:
                 logger.error("Overall operation timed out")
@@ -153,20 +252,46 @@ User Query: {user_query}
                 except Exception as cleanup_error:
                     logger.error(f"Error during cleanup: {str(cleanup_error)}")
 
-    async def get_itinerary(self, user_query: str, history: list = None) -> str:
+    async def get_itinerary(self, user_query: str, session_id: Optional[str] = None,
+                          user_id: Optional[str] = None, use_memory: bool = True,
+                          max_context_messages: int = 10) -> tuple[str, str, bool]:
         """
-        Generate travel itinerary with complete response
+        Generate travel itinerary with complete response and chat memory
         
         Args:
             user_query: User's travel planning query
-            history: Optional conversation history
+            session_id: Optional chat session ID
+            user_id: Optional user ID
+            use_memory: Whether to use chat memory
+            max_context_messages: Maximum context messages to use
             
         Returns:
-            str: Complete travel itinerary
+            tuple: (response_content, session_id, context_used)
         """
         connection_successful = False
+        context_used = False
         
         try:
+            # Create new session if needed
+            if use_memory and not session_id:
+                session_id = await chat_memory_service.create_session(
+                    user_id=user_id,
+                    title=f"Travel Chat - {user_query[:50]}..."
+                )
+                logger.info(f"Created new session: {session_id}")
+            
+            # Save user message to memory
+            if use_memory and session_id:
+                await self._save_message_to_memory(session_id, "user", user_query)
+            
+            # Build context-aware prompt
+            if use_memory and session_id:
+                enhanced_query, context_used = await self._build_context_prompt(
+                    user_query, session_id, max_context_messages
+                )
+            else:
+                enhanced_query = user_query
+            
             # Try to connect with retry logic
             connection_successful = await self._connect_with_retry()
             
@@ -180,17 +305,21 @@ User Query: {user_query}
             
             agent = Agent(
                 name="Travel Planner",
-                instructions=self.instructions,
+                instructions=self.base_instructions,
                 mcp_servers=mcp_servers,
                 model=settings.OPENAI_MODEL
             )
             
+            context_note = "Using conversation history for context." if context_used else "No previous conversation context."
+            availability_note = "Real-time search tools are available." if connection_successful else "Real-time search tools are currently unavailable."
+            
             task = f"""You are a helpful travel planner assistant. 
-{'Use the connected MCP tool to assist with travel planning tasks.' if connection_successful else 'Provide general travel recommendations based on your knowledge.'}
+{self.base_instructions}
 
-User Query: {user_query}
+{context_note}
+{availability_note}
 
-{'Note: Real-time search tools are available for flights and hotels.' if connection_successful else 'Note: Real-time search tools are currently unavailable, but I can provide general guidance and recommendations.'}
+{enhanced_query}
 """
             
             # Set overall timeout for the operation
@@ -201,15 +330,25 @@ User Query: {user_query}
                 )
                 
                 # Extract the final_output from the result
+                response_content = ""
                 if hasattr(result, 'final_output') and result.final_output:
-                    return result.final_output
+                    response_content = result.final_output
                 else:
                     logger.warning(f"No final_output in result: {result}")
-                    return str(result)
+                    response_content = str(result)
+                
+                # Save assistant response to memory
+                if use_memory and session_id and response_content:
+                    await self._save_message_to_memory(
+                        session_id, "assistant", response_content,
+                        metadata={"context_used": context_used, "connection_successful": connection_successful}
+                    )
+                
+                return response_content, session_id, context_used
                     
             except asyncio.TimeoutError:
                 logger.error("Overall operation timed out")
-                return f"""# Travel Planning Request - Timeout
+                timeout_message = f"""# Travel Planning Request - Timeout
 
 ⚠️ **Service Timeout Notice**
 
@@ -229,10 +368,12 @@ While we couldn't fetch real-time data, I recommend checking major travel bookin
 
 This timeout is usually temporary and related to high service demand or network connectivity issues."""
                 
+                return timeout_message, session_id, context_used
+                
         except Exception as e:
             logger.error(f"Error in get_itinerary: {str(e)}")
             if "timeout" in str(e).lower() or "timed out" in str(e).lower():
-                return f"""# Travel Planning Error - Timeout
+                error_message = f"""# Travel Planning Error - Timeout
 
 ⚠️ **Service Timeout**
 
@@ -249,8 +390,9 @@ The travel search service timed out while processing your request: "{user_query}
 3. Checking travel sites directly as an alternative
 
 We apologize for the inconvenience and appreciate your patience."""
+                return error_message, session_id, context_used
             else:
-                return f"Error occurred: {str(e)}"
+                return f"Error occurred: {str(e)}", session_id, context_used
         finally:
             if connection_successful:
                 try:
@@ -265,6 +407,7 @@ We apologize for the inconvenience and appreciate your patience."""
             "service": "healthy",
             "mcp_server": "unknown",
             "openai_client": "unknown",
+            "chat_memory": "unknown",
             "timestamp": asyncio.get_event_loop().time()
         }
         
@@ -279,10 +422,17 @@ We apologize for the inconvenience and appreciate your patience."""
         
         # Check OpenAI client (simple test)
         try:
-            # This is a minimal test - you might want to make it more comprehensive
             health_status["openai_client"] = "configured"
         except Exception as e:
             health_status["openai_client"] = f"error: {str(e)}"
+        
+        # Check chat memory service
+        try:
+            memory_stats = await chat_memory_service.get_stats()
+            health_status["chat_memory"] = "healthy" if memory_stats.get("connected") else "unhealthy"
+            health_status["memory_stats"] = memory_stats
+        except Exception as e:
+            health_status["chat_memory"] = f"unhealthy: {str(e)}"
         
         return health_status
 
