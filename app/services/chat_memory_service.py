@@ -7,10 +7,11 @@ from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase, AsyncI
 from pymongo import IndexModel, ASCENDING, DESCENDING
 from pymongo.errors import DuplicateKeyError
 from pydantic import BaseModel, Field
-
+from dotenv import load_dotenv
 from app.core.config import settings
 from app.core.logging import logger
 
+load_dotenv()
 
 class ChatMessage(BaseModel):
     """Individual chat message model"""
@@ -59,25 +60,21 @@ class ChatMemoryService:
             return
             
         try:
-            # Get MongoDB URL from settings
-            mongodb_url = getattr(settings, 'MONGODB_URL', 
-                "mongodb+srv://fahimarefin83:17qkUEA4epjq3kvL@cluster0.pv1rlle.mongodb.net/tour_booking_db?retryWrites=true&w=majority&appName=Cluster0")
+            # Get MongoDB URL from environment
+            mongodb_url = os.getenv('MONGODB_URL')
+            
+            if not mongodb_url:
+                raise ValueError("MONGODB_URL not found in environment variables")
             
             self.client = AsyncIOMotorClient(mongodb_url)
             self.db = self.client.tour_booking_db
             self.sessions_collection = self.db.chat_sessions
             self.messages_collection = self.db.chat_messages
             
-            # Create indexes for better performance
-            await self._create_indexes()
-            
-            # Test connection
-            await self.client.admin.command('ping')
             self._connected = True
-            logger.info("Connected to MongoDB for chat memory service")
             
         except Exception as e:
-            logger.error(f"Failed to connect to MongoDB: {str(e)}")
+            logger.error(f"Failed to connect to MongoDB: {e}")
             raise
     
     async def disconnect(self):

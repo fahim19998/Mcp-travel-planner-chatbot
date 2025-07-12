@@ -1,5 +1,6 @@
 # app/core/config.py
 from pydantic_settings import BaseSettings
+from pydantic import Field
 from typing import List
 import os
 
@@ -49,6 +50,9 @@ class Settings(BaseSettings):
     # Logging
     LOG_LEVEL: str = "INFO"
     LOG_FORMAT: str = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+
+    # MongoDB Configuration - Fix the field name mapping
+    mongodb_url: str = Field(alias='MONGODB_URL')
     
     # Debug Mode
     DEBUG: bool = False
