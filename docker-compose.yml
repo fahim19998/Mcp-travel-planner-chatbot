@@ -6,17 +6,18 @@ services:
       context: .
       dockerfile: Dockerfile
     ports:
-      - "8000:8000"
+      - "8018:8018"
     environment:
       - OPENAI_API_KEY=${OPENAI_API_KEY}
       - MCP_SERVER_URL=${MCP_SERVER_URL:-https://agents-mcp-hackathon-travel-planner-mcp.hf.space/gradio_api/mcp/sse}
       - OPENAI_MODEL=${OPENAI_MODEL:-gpt-4.1}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - PORT=8018
     env_file:
       - .env
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      test: ["CMD", "curl", "-f", "http://localhost:8018/health"]
       interval: 30s
       timeout: 10s
       retries: 3
