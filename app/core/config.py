@@ -23,13 +23,67 @@ class Settings(BaseSettings):
     # OpenAI Configuration
     OPENAI_BASE_URL: str = "https://api.openai.com/v1"
     OPENAI_MODEL: str = "gpt-4.1"
+    OPENAI_TIMEOUT: float = 60.0
+    
+    # MCP Server Timeout Configuration
+    MCP_TIMEOUT: float = 30.0
+    MCP_MAX_RETRIES: int = 3
+    MCP_RETRY_DELAY: float = 2.0
+    
+    # General Timeout Settings (in seconds)
+    OVERALL_OPERATION_TIMEOUT: float = 120.0
+    STREAM_CHUNK_TIMEOUT: float = 30.0
+    HEALTH_CHECK_TIMEOUT: float = 5.0
+    
+    # Connection Pool Settings
+    MAX_CONNECTIONS: int = 10
+    MAX_KEEPALIVE_CONNECTIONS: int = 5
+    
+    # Request Management
+    MAX_CONCURRENT_REQUESTS: int = 20
+    REQUEST_CLEANUP_INTERVAL: float = 300.0  # 5 minutes
+    
+    # Environment Configuration
+    ENVIRONMENT: str = "development"
     
     # Logging
     LOG_LEVEL: str = "INFO"
+    LOG_FORMAT: str = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+    
+    # Debug Mode
+    DEBUG: bool = False
     
     class Config:
         env_file = ".env"
         case_sensitive = True
+    
+    @property
+    def timeout_config(self) -> dict:
+        """Get timeout configuration based on environment"""
+        base_config = {
+            "mcp_timeout": self.MCP_TIMEOUT,
+            "openai_timeout": self.OPENAI_TIMEOUT,
+            "overall_timeout": self.OVERALL_OPERATION_TIMEOUT,
+            "max_retries": self.MCP_MAX_RETRIES,
+            "retry_delay": self.MCP_RETRY_DELAY,
+            "health_check_timeout": self.HEALTH_CHECK_TIMEOUT
+        }
+        
+        # Adjust timeouts based on environment
+        if self.ENVIRONMENT == "production":
+            base_config.update({
+                "mcp_timeout": self.MCP_TIMEOUT * 1.5,
+                "overall_timeout": self.OVERALL_OPERATION_TIMEOUT * 1.5,
+                "max_retries": self.MCP_MAX_RETRIES + 2
+            })
+        elif self.ENVIRONMENT == "testing":
+            base_config.update({
+                "mcp_timeout": min(self.MCP_TIMEOUT * 0.5, 10.0),
+                "overall_timeout": min(self.OVERALL_OPERATION_TIMEOUT * 0.5, 30.0),
+                "max_retries": max(self.MCP_MAX_RETRIES - 1, 1)
+            })
+        
+        return base_config
 
 
 settings = Settings()
