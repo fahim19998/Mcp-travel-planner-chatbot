@@ -72,10 +72,9 @@ async def generate_streaming_response(
         chunk_index = 0
         context_used = False
         
-        # Create async generator with timeout
-        async def _generate_with_timeout():
-            nonlocal chunk_index, context_used
-            try:
+        # Stream with timeout using asyncio.timeout (Python 3.11+)
+        try:
+            async with asyncio.timeout(operation_timeout):
                 async for chunk in travel_service.get_itinerary_stream(
                     user_query, 
                     session_id=session_id,
@@ -84,30 +83,18 @@ async def generate_streaming_response(
                     max_context_messages=max_context_messages
                 ):
                     chunk_index += 1
-                    yield chunk
-            except asyncio.TimeoutError:
-                yield "⚠️ **Operation Timeout**: The travel search is taking longer than expected. Please try again with a simpler query or check back later."
-                active_requests[request_id]["status"] = "timeout"
-                request_metrics["timeout_requests"] += 1
-            except Exception as e:
-                yield f"❌ **Error**: {str(e)}"
-                active_requests[request_id]["status"] = "error"
-                request_metrics["failed_requests"] += 1
-        
-        # Stream with timeout
-        try:
-            async for chunk in asyncio.wait_for(_generate_with_timeout(), timeout=operation_timeout):
-                elapsed_time = time.time() - start_time
-                response_chunk = {
-                    "chunk": chunk,
-                    "is_complete": False,
-                    "request_id": request_id,
-                    "session_id": session_id,
-                    "elapsed_time": elapsed_time,
-                    "chunk_index": chunk_index,
-                    "context_used": context_used
-                }
-                yield f"data: {json.dumps(response_chunk)}\n\n"
+                    elapsed_time = time.time() - start_time
+                    response_chunk = {
+                        "chunk": chunk,
+                        "is_complete": False,
+                        "request_id": request_id,
+                        "session_id": session_id,
+                        "elapsed_time": elapsed_time,
+                        "chunk_index": chunk_index,
+                        "context_used": context_used
+                    }
+                    yield f"data: {json.dumps(response_chunk)}\n\n"
+                    
         except asyncio.TimeoutError:
             logger.error(f"Streaming response timeout for request {request_id}")
             active_requests[request_id]["status"] = "timeout"
@@ -116,6 +103,22 @@ async def generate_streaming_response(
             error_chunk = {
                 "error": f"Request timed out after {operation_timeout} seconds. Please try again with a simpler query.",
                 "error_type": "timeout",
+                "is_complete": True,
+                "request_id": request_id,
+                "session_id": session_id,
+                "elapsed_time": time.time() - start_time,
+                "retry_suggested": True
+            }
+            yield f"data: {json.dumps(error_chunk)}\n\n"
+            return
+        except Exception as e:
+            logger.error(f"Error in streaming iteration: {str(e)}")
+            active_requests[request_id]["status"] = "error"
+            request_metrics["failed_requests"] += 1
+            
+            error_chunk = {
+                "error": f"Streaming error: {str(e)}",
+                "error_type": "streaming_error",
                 "is_complete": True,
                 "request_id": request_id,
                 "session_id": session_id,
