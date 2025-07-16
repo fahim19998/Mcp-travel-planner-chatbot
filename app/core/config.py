@@ -92,3 +92,5 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+# Set environment variable based on current environment
