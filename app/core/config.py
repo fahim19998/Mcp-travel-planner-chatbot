@@ -4,7 +4,6 @@ from pydantic import Field
 from typing import List
 import os
 
-
 class Settings(BaseSettings):
     """Application settings"""
     
@@ -15,8 +14,11 @@ class Settings(BaseSettings):
     API_V1_STR: str = "/api/v1"
     PORT: int = 8018
     
-    # CORS
-    ALLOWED_ORIGINS: List[str] = ["http://localhost:3000", "http://localhost:8018"]
+    # CORS - Fixed for production
+    ALLOWED_ORIGINS: List[str] = Field(
+        default=["http://localhost:3000", "http://localhost:8018"],
+        description="List of allowed origins for CORS"
+    )
     
     # External APIs
     OPENAI_API_KEY: str
@@ -51,7 +53,7 @@ class Settings(BaseSettings):
     # Logging
     LOG_LEVEL: str = "INFO"
     LOG_FORMAT: str = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-
+    
     # MongoDB Configuration - Fix the field name mapping
     mongodb_url: str = Field(alias='MONGODB_URL')
     
@@ -61,6 +63,21 @@ class Settings(BaseSettings):
     class Config:
         env_file = ".env"
         case_sensitive = True
+    
+    @property
+    def cors_origins(self) -> List[str]:
+        """Get CORS origins based on environment"""
+        if self.ENVIRONMENT == "production":
+            # In production, get origins from environment variable
+            origins_str = os.getenv("CORS_ORIGINS", "")
+            if origins_str:
+                return [origin.strip() for origin in origins_str.split(",")]
+            else:
+                # Fallback: allow all origins in production (less secure)
+                return ["*"]
+        else:
+            # Development/testing: use configured origins
+            return self.ALLOWED_ORIGINS
     
     @property
     def timeout_config(self) -> dict:
@@ -90,6 +107,5 @@ class Settings(BaseSettings):
         
         return base_config
 
-
+# Create settings instance
 settings = Settings()
-
