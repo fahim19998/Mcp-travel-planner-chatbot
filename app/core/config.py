@@ -16,8 +16,20 @@ class Settings(BaseSettings):
     
     # CORS - Fixed for production
     ALLOWED_ORIGINS: List[str] = Field(
-        default=["http://localhost:3000", "http://localhost:8018"],
+        default=[
+            "http://localhost:3000", 
+            "http://localhost:8018",
+            "https://hvarlocalguide.com",
+            "https://www.hvarlocalguide.com",
+            "https://bot.hvarlocalguide.com"
+        ],
         description="List of allowed origins for CORS"
+    )
+    
+    # Production CORS Origins (from environment variable)
+    CORS_ORIGINS: str = Field(
+        default="",
+        description="Comma-separated list of CORS origins for production"
     )
     
     # External APIs
@@ -69,12 +81,11 @@ class Settings(BaseSettings):
         """Get CORS origins based on environment"""
         if self.ENVIRONMENT == "production":
             # In production, get origins from environment variable
-            origins_str = os.getenv("CORS_ORIGINS", "")
-            if origins_str:
-                return [origin.strip() for origin in origins_str.split(",")]
+            if self.CORS_ORIGINS:
+                return [origin.strip() for origin in self.CORS_ORIGINS.split(",")]
             else:
-                # Fallback: allow all origins in production (less secure)
-                return ["*"]
+                # Production fallback: use configured origins
+                return self.ALLOWED_ORIGINS
         else:
             # Development/testing: use configured origins
             return self.ALLOWED_ORIGINS
