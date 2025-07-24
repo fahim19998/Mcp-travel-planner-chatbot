@@ -6,8 +6,6 @@ from app.core.config import settings
 # Create logger
 logger = logging.getLogger("travel_planner")
 
-# Configure logging
-
 def setup_logging():
     """Setup logging configuration"""
     
