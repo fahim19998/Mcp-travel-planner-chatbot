@@ -1,11 +1,18 @@
 # app/core/config.py
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import Field
 from typing import List
 import os
 
 class Settings(BaseSettings):
     """Application settings"""
+    
+    # Use Pydantic v2 model configuration
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        case_sensitive=True,
+        extra='ignore'  # This will ignore extra environment variables like MONGODB_URL
+    )
     
     PROJECT_NAME: str = "Travel Planner API"
     VERSION: str = "1.0.0"
@@ -59,6 +66,11 @@ class Settings(BaseSettings):
     MAX_CONCURRENT_REQUESTS: int = 20
     REQUEST_CLEANUP_INTERVAL: float = 300.0  # 5 minutes
     
+    # Chat Memory Settings (for browser cache)
+    MAX_CONTEXT_MESSAGES: int = 20
+    MAX_MESSAGE_LENGTH: int = 10000
+    CONTEXT_TOKEN_LIMIT: int = 8000
+    
     # Environment Configuration
     ENVIRONMENT: str = "development"
     
@@ -66,15 +78,8 @@ class Settings(BaseSettings):
     LOG_LEVEL: str = "INFO"
     LOG_FORMAT: str = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
     
-    # MongoDB Configuration - Fix the field name mapping
-    mongodb_url: str = Field(alias='MONGODB_URL')
-    
     # Debug Mode
     DEBUG: bool = False
-    
-    class Config:
-        env_file = ".env"
-        case_sensitive = True
     
     @property
     def cors_origins(self) -> List[str]:
