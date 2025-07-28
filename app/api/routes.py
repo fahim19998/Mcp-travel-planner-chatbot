@@ -29,6 +29,7 @@ request_metrics = {
     "successful_requests": 0,
     "failed_requests": 0,
     "timeout_requests": 0,
+    "hvar_related_requests": 0,
     "start_time": time.time()
 }
 
@@ -42,19 +43,33 @@ def cleanup_old_requests(max_age_seconds: float = 3600):
     for req_id in to_remove:
         del active_requests[req_id]
 
+def is_hvar_related_query(query: str) -> bool:
+    """Check if query is related to Hvar or HVAR Local Guide services"""
+    hvar_keywords = ["hvar", "croatia", "croatian", "adriatic", "dalmatia", "island"]
+    service_keywords = ["boat", "tour", "transfer", "guide", "wine", "accommodation", "restaurant", "blue cave", "pakleni"]
+    
+    query_lower = query.lower()
+    return any(keyword in query_lower for keyword in hvar_keywords + service_keywords)
+
 async def generate_streaming_response(
     user_query: str, 
     request_id: str,
     context_messages: Optional[list] = None,
     timeout: Optional[float] = None
 ) -> AsyncGenerator[str, None]:
-    """Generate streaming response for travel planning with timeout handling"""
+    """Generate streaming response for HVAR Local Guide travel planning with timeout handling"""
     
     start_time = time.time()
+    is_hvar_query = is_hvar_related_query(user_query)
+    
+    if is_hvar_query:
+        request_metrics["hvar_related_requests"] += 1
+    
     active_requests[request_id] = {
         "start_time": start_time,
         "query": user_query[:100] + "..." if len(user_query) > 100 else user_query,
-        "status": "processing"
+        "status": "processing",
+        "is_hvar_related": is_hvar_query
     }
     
     try:
@@ -90,14 +105,28 @@ async def generate_streaming_response(
             active_requests[request_id]["status"] = "timeout"
             request_metrics["timeout_requests"] += 1
             
+            # Provide HVAR Local Guide branded timeout message
+            timeout_message = """
+🏝️ **HVAR Local Guide - We're Still Here!**
+
+⚠️ The automated search took longer than expected, but don't worry! As your local experts on the beautiful island of Hvar, we're always ready to help you plan the perfect Croatian adventure.
+
+📞 **Contact us directly for immediate assistance:**
+📱 WhatsApp: +385 98 557 311
+✉️ Email: info@hvarlocalguide.com
+🌐 Website: https://hvarlocalguide.com
+
+*Personal service is always faster than automated searches!* 
+""" if is_hvar_query else f"Request timed out after {operation_timeout} seconds. Please try again with a simpler query."
+            
             error_chunk = StreamChunk(
-                chunk="",
+                chunk=timeout_message,
                 is_complete=True,
                 request_id=request_id,
                 elapsed_time=time.time() - start_time,
                 chunk_index=chunk_index,
                 context_used=context_used,
-                error=f"Request timed out after {operation_timeout} seconds. Please try again with a simpler query.",
+                error=f"Request timed out after {operation_timeout} seconds",
                 error_type="timeout",
                 retry_suggested=True
             )
@@ -109,14 +138,26 @@ async def generate_streaming_response(
             active_requests[request_id]["status"] = "error"
             request_metrics["failed_requests"] += 1
             
+            error_message = """
+🏝️ **HVAR Local Guide - Technical Hiccup!**
+
+Don't let a technical issue stop your Hvar adventure! Our experienced team is always ready to help.
+
+📞 **Get personal assistance:**
+📱 WhatsApp: +385 98 557 311
+✉️ Email: info@hvarlocalguide.com
+
+*Sometimes the best travel planning happens with a personal touch!*
+""" if is_hvar_query else f"Streaming error: {str(e)}"
+            
             error_chunk = StreamChunk(
-                chunk="",
+                chunk=error_message,
                 is_complete=True,
                 request_id=request_id,
                 elapsed_time=time.time() - start_time,
                 chunk_index=chunk_index,
                 context_used=context_used,
-                error=f"Streaming error: {str(e)}",
+                error=str(e),
                 error_type="streaming_error",
                 retry_suggested=True
             )
@@ -143,8 +184,26 @@ async def generate_streaming_response(
         request_metrics["failed_requests"] += 1
         
         error_type = "timeout" if "timeout" in str(e).lower() else "general"
+        
+        # Provide branded error message for HVAR queries
+        if is_hvar_query:
+            error_message = """
+🏝️ **HVAR Local Guide - We're Here to Help!**
+
+While our system encountered a brief issue, our team is always available for personalized assistance!
+
+📞 **Contact us now:**
+📱 WhatsApp: +385 98 557 311, +385 95 531 2248, +385 95 875 39772
+✉️ Email: info@hvarlocalguide.com, mario@hvarlocalguide.com, anamaria@hvarlocalguide.com
+🌐 Website: https://hvarlocalguide.com
+
+*Your perfect Hvar experience is just a message away!*
+"""
+        else:
+            error_message = str(e)
+        
         error_chunk = StreamChunk(
-            chunk="",
+            chunk=error_message,
             is_complete=True,
             request_id=request_id,
             elapsed_time=time.time() - start_time,
@@ -162,18 +221,20 @@ async def generate_streaming_response(
             del active_requests[request_id]
 
 @travel_router.post("/chat", response_model=ChatResponse)
-async def travel_chat(
+async def hvar_local_guide_chat(
     request: ChatRequest,
     background_tasks: BackgroundTasks,
     stream: bool = Query(False, description="Enable streaming response"),
     timeout: Optional[float] = Query(None, description="Request timeout in seconds", ge=5.0, le=300.0)
 ):
     """
-    Simple chat endpoint for travel planning with browser cache-based context
+    HVAR Local Guide chat endpoint for travel planning with browser cache-based context
     
-    - Takes only a query and optional context messages from browser cache
+    - Virtual assistant for HVAR Local Guide tourist agency
+    - Takes query and optional context messages from browser cache
     - No database or user ID required
     - Context is managed entirely on the client side
+    - Integrated RAG system for HVAR Local Guide services
     """
     request_id = str(uuid.uuid4())
     request_metrics["total_requests"] += 1
@@ -182,6 +243,8 @@ async def travel_chat(
     # Validate request
     if not request.query.strip():
         raise HTTPException(status_code=400, detail="Query cannot be empty")
+    
+    is_hvar_query = is_hvar_related_query(request.query)
     
     # Validate context messages if provided
     context_messages = None
@@ -195,7 +258,7 @@ async def travel_chat(
         
         logger.info(f"Using {len(context_messages)} context messages")
     
-    logger.info(f"Received travel chat request: {request.query[:100]}... (ID: {request_id}, Stream: {stream})")
+    logger.info(f"Received HVAR Local Guide chat request: {request.query[:100]}... (ID: {request_id}, Stream: {stream}, Hvar-related: {is_hvar_query})")
     
     # Add background cleanup task
     background_tasks.add_task(cleanup_old_requests)
@@ -216,7 +279,8 @@ async def travel_chat(
                     "Connection": "keep-alive",
                     "Access-Control-Allow-Origin": "*",
                     "Access-Control-Allow-Headers": "Cache-Control",
-                    "X-Request-ID": request_id
+                    "X-Request-ID": request_id,
+                    "X-Service-Provider": "HVAR-Local-Guide"
                 }
             )
         else:
@@ -235,12 +299,15 @@ async def travel_chat(
                 processing_time = time.time() - start_time
                 request_metrics["successful_requests"] += 1
                 
+                if is_hvar_query:
+                    request_metrics["hvar_related_requests"] += 1
+                
                 context_used = bool(context_messages and len(context_messages) > 0)
                 context_messages_count = len(context_messages) if context_messages else 0
                 
                 return ChatResponse(
                     status="success",
-                    message="Travel response generated successfully",
+                    message="HVAR Local Guide response generated successfully",
                     content=content,
                     processing_time=processing_time,
                     context_used=context_used,
@@ -251,7 +318,38 @@ async def travel_chat(
                 logger.error(f"Request {request_id} timed out after {operation_timeout} seconds")
                 request_metrics["timeout_requests"] += 1
                 
-                timeout_message = f"""# Request Timeout
+                if is_hvar_query:
+                    timeout_message = f"""# HVAR Local Guide - Personal Service Available
+
+🏝️ **Don't worry - we're still here to help!**
+
+⚠️ **Search Timeout:** Our automated search took longer than expected for your query: "{request.query}"
+
+**Why this happened:**
+- High demand on travel search services
+- Complex search requirements
+- Network connectivity issues
+
+**Your solution - Personal Service:**
+As local experts on the beautiful island of Hvar, we offer something better than automated searches - personalized recommendations!
+
+**🌊 Our Services Include:**
+- Boat excursions to Blue Cave, Pakleni Islands, Golden Horn
+- Speedboat transfers Hvar ↔ Split Airport
+- Guided tours with licensed guides
+- Wine & gastronomy experiences
+- Private apartments & boutique accommodation
+
+**📞 Contact us now for immediate assistance:**
+📱 WhatsApp: +385 98 557 311, +385 95 531 2248, +385 95 875 39772
+✉️ Email: info@hvarlocalguide.com, mario@hvarlocalguide.com, anamaria@hvarlocalguide.com
+🌐 Website: https://hvarlocalguide.com
+
+💬 **Ready to explore Hvar?** Feel free to contact our team directly - we're happy to assist with personalized recommendations and instant booking!
+
+*Sometimes the best travel planning happens with a personal touch from local experts!*"""
+                else:
+                    timeout_message = f"""# Request Timeout
 
 ⚠️ **Your travel search request timed out after {operation_timeout} seconds.**
 
@@ -261,12 +359,14 @@ async def travel_chat(
 
 **Solutions:**
 1. **Try again** - The service might be less busy now
-2. **Simplify your query** - Be more specific about dates and destinations
+2. **Simplify your query** - Be more specific about dates and destinations  
 3. **Break it down** - Search for flights and hotels separately
 4. **Use shorter timeframes** - Search for shorter trips first
 
 **Example of a simpler query:**
 "Find flights and hotels for 2 adults in Paris for 3 days in September"
+
+*Powered by HVAR Local Guide - Your Croatian travel experts*
 
 We apologize for the inconvenience and appreciate your patience."""
 
@@ -282,69 +382,68 @@ We apologize for the inconvenience and appreciate your patience."""
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Error in travel_chat: {str(e)}")
+        logger.error(f"Error in hvar_local_guide_chat: {str(e)}")
         request_metrics["failed_requests"] += 1
         
-        # Return user-friendly error message
+        # Return user-friendly error message with HVAR branding
         if "timeout" in str(e).lower():
             raise HTTPException(
                 status_code=408, 
-                detail="Request timeout. Please try again with a simpler query."
+                detail="Request timeout. Please contact HVAR Local Guide directly for immediate assistance: +385 98 557 311"
             )
         else:
-            raise HTTPException(status_code=500, detail="Internal server error. Please try again.")
+            raise HTTPException(
+                status_code=500, 
+                detail="Technical issue encountered. Contact HVAR Local Guide for personalized service: info@hvarlocalguide.com"
+            )
 
 @travel_router.get("/health", response_model=HealthResponse)
 async def health_check():
-    """Check the health of the travel service"""
+    """Health check endpoint for HVAR Local Guide travel service"""
     try:
         health_status = await travel_service.health_check()
-        
-        return HealthResponse(
-            service=health_status["service"],
-            mcp_server=health_status["mcp_server"],
-            openai_client=health_status["openai_client"],
-            timestamp=health_status["timestamp"]
-        )
-        
+        return HealthResponse(**health_status)
     except Exception as e:
         logger.error(f"Health check failed: {str(e)}")
-        return HealthResponse(
-            service="unhealthy",
-            mcp_server="unknown",
-            openai_client="unknown",
-            timestamp=time.time()
-        )
+        raise HTTPException(status_code=503, detail="Service health check failed")
 
 @travel_router.get("/metrics", response_model=ServiceMetrics)
-async def get_metrics():
-    """Get service metrics"""
-    try:
-        uptime_seconds = time.time() - request_metrics["start_time"]
-        
-        return ServiceMetrics(
-            total_requests=request_metrics["total_requests"],
-            successful_requests=request_metrics["successful_requests"],
-            failed_requests=request_metrics["failed_requests"],
-            timeout_requests=request_metrics["timeout_requests"],
-            uptime_seconds=uptime_seconds,
-            active_requests=len(active_requests)
-        )
-        
-    except Exception as e:
-        logger.error(f"Error getting metrics: {str(e)}")
-        raise HTTPException(status_code=500, detail="Failed to retrieve metrics")
+async def get_service_metrics():
+    """Get service metrics and statistics"""
+    uptime = time.time() - request_metrics["start_time"]
+    
+    return ServiceMetrics(
+        total_requests=request_metrics["total_requests"],
+        successful_requests=request_metrics["successful_requests"],
+        failed_requests=request_metrics["failed_requests"],
+        timeout_requests=request_metrics["timeout_requests"],
+        uptime_seconds=uptime,
+        active_requests=len(active_requests)
+    )
 
-@travel_router.get("/active-requests")
-async def get_active_requests():
-    """Get currently active requests (for debugging)"""
-    try:
-        return {
-            "active_requests": active_requests,
-            "count": len(active_requests),
-            "timestamp": time.time()
-        }
-        
-    except Exception as e:
-        logger.error(f"Error getting active requests: {str(e)}")
-        raise HTTPException(status_code=500, detail="Failed to retrieve active requests")
+@travel_router.get("/info")
+async def service_info():
+    """Get information about HVAR Local Guide service"""
+    return {
+        "service": "HVAR Local Guide Virtual Assistant",
+        "description": "Professional tourist agency based on the island of Hvar, Croatia",
+        "services": [
+            "Boat excursions (Blue Cave, Pakleni Islands, Golden Horn)",
+            "Speedboat transfers (Hvar ↔ Split Airport)",
+            "Guided tours with licensed guides",
+            "Wine & gastronomy experiences", 
+            "Private apartments & boutique accommodation"
+        ],
+        "contact": {
+            "website": "https://hvarlocalguide.com",
+            "whatsapp": ["+385 98 557 311", "+385 95 531 2248", "+385 95 875 39772"],
+            "emails": ["info@hvarlocalguide.com", "mario@hvarlocalguide.com", "anamaria@hvarlocalguide.com"]
+        },
+        "features": [
+            "RAG-enhanced responses with local expertise",
+            "Real-time travel search integration",
+            "Context-aware conversations",
+            "Streaming responses",
+            "Personalized recommendations"
+        ]
+    }
